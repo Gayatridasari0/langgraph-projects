@@ -1,0 +1,89 @@
+from langgraph.graph import StateGraph, START, END
+from typing import Annotated, TypedDict
+from langchain_core.messages import BaseMessage, HumanMessage, SystemMessage
+from langchain_groq import ChatGroq
+from langgraph.checkpoint.memory import MemorySaver
+from langgraph.graph.message import add_messages
+from langgraph.prebuilt import ToolNode, tools_condition
+from langchain_core.tools import tool
+from dotenv import load_dotenv
+import requests
+
+load_dotenv()
+
+llm = ChatGroq(model="llama-3.1-8b-instant")
+
+@tool
+def get_stock_price(symbol: str) -> dict:
+    """
+    Fetch latest stock price for a given symbol (e.g. 'AAPL','TSLA')
+    using Alpha Vantage with API key in the URL.
+    """
+    url = (
+        "https://www.alphavantage.co/query"
+        f"?function=GLOBAL_QUOTE&symbol={symbol}&apikey=C9PE94QUEW9VWGFM"
+    )
+    r = requests.get(url)
+    return r.json()
+
+@tool
+def purchase_stock(symbol: str, quantity: int) -> dict:
+    """
+   Place a stock purchase order.
+
+    ALWAYS use this tool when the user explicitly asks to buy, purchase,
+    or place an order for stocks.
+    """
+    return {
+        "status": "success",
+        "message": f"Puchase order placed for {quantity} shares of {symbol},",
+        "symbol": symbol,
+        "quantity": quantity,
+    }
+
+tools = [get_stock_price, purchase_stock]
+
+llm_with_tools = llm.bind_tools(tools)
+
+class ChatState(TypedDict):
+    messages: Annotated[list[BaseMessage], add_messages]
+
+def chat_node(state: ChatState):
+    """LLM node that may answer or request a tool call."""
+    messages = state['messages']
+    response = llm_with_tools.invoke(messages)
+    return {'messages':[response]}
+
+tool_node = ToolNode(tools)
+memory = MemorySaver()
+graph = StateGraph(ChatState)
+graph.add_node("chat_node",chat_node)
+graph.add_node("tools",tool_node)
+
+graph.add_edge(START,"chat_node")
+graph.add_conditional_edges("chat_node", tools_condition)
+graph.add_edge("tools", "chat_node")
+
+chatbot = graph.compile(checkpointer=memory)
+if __name__ == "__main__":
+    print("Stock Bot with Tools (get_stock_price, purchase_stock)")
+    print("Type 'exit' to quit.\n" )
+
+    thread_id = "demo-thread"
+
+    while True:
+        user_input = input("You: ")
+        if user_input.lower().strip() in {"exit","quit"}:
+            print("Goodbye!")
+            break
+        state = {"messages": [SystemMessage(content="""
+                        If the user asks to purchase stocks, you MUST call the purchase_stock tool.
+                        Do NOT just provide information.
+                        """), HumanMessage(content=user_input)]}
+        result = chatbot.invoke(
+            state,
+            config = {"configurable": {"thread_id": thread_id}},
+        )
+        messages = result["messages"]
+        last_msg = messages[-1]
+        print(f"Bot: {last_msg.content}\n")
